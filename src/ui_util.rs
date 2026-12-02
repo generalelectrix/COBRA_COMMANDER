@@ -115,8 +115,14 @@ pub fn search_combo(
                 state.highlight = state.highlight.saturating_sub(1);
             }
 
+            // The list keeps one height, whatever it holds. A popup lays out
+            // within its size from the last frame, so a list that shrank
+            // would never grow back.
+            let list_height = ui.spacing().combo_height;
             egui::ScrollArea::vertical()
-                .max_height(ui.spacing().combo_height)
+                .max_height(list_height)
+                .min_scrolled_height(list_height)
+                .auto_shrink([true, false])
                 .show(ui, |ui| {
                     if found.is_empty() {
                         ui.weak("(no match)");
@@ -127,7 +133,7 @@ pub fn search_combo(
                         };
                         let highlighted = position == state.highlight;
                         let row = ui.selectable_label(highlighted, *name);
-                        if highlighted && (opening || up || down) {
+                        if highlighted && (opening || field.changed() || up || down) {
                             row.scroll_to_me(None);
                         }
                         if row.clicked() {
@@ -260,5 +266,53 @@ mod tests {
             harness.get_by_role(Role::TextInput).value().as_deref(),
             Some("")
         );
+    }
+
+    #[test]
+    fn render_search_combo() {
+        let names = [
+            "Amber",
+            "Beacon",
+            "Blinder",
+            "Cyclorama",
+            "Floodlight",
+            "Followspot",
+            "Fresnel",
+            "Gobo",
+            "Laser",
+            "Moonflower",
+            "Par",
+            "Scanner",
+            "Spotlight",
+            "Strobe",
+            "Uplight",
+            "Wash",
+        ];
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(240.0, 300.0))
+            .build_ui_state(
+                |ui, selected: &mut usize| {
+                    search_combo(ui, "combo", &names, selected);
+                },
+                names.len() - 2,
+            );
+
+        // The search field sits above the list, scrolled to the current choice.
+        harness.get_by_role(Role::ComboBox).click();
+        harness.run();
+        harness.snapshot("search_combo_open");
+
+        // A query with a typo narrows the list.
+        let query = "lihgt";
+        harness.get_by_role(Role::TextInput).type_text(query);
+        harness.run();
+        harness.snapshot("search_combo_filtered");
+
+        // Clearing the query brings back the popup as it opened.
+        for _ in query.chars() {
+            harness.key_press(egui::Key::Backspace);
+        }
+        harness.run();
+        harness.snapshot("search_combo_open");
     }
 }
