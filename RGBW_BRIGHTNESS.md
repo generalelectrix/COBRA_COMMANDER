@@ -89,6 +89,7 @@ not size-bound. Absolute lumens fall together; the ratio survives.
 
 **Amber** (590 nm) at equal drive gives ~0.5–0.8× a red's lumens
 ([Moon LEDs technical brief](https://www.moon-leds.com/news-what-is-amber-led-pc-amber-1800k-2200k-monochromatic-amber.html)).
+`AMBER_DIODE.md` covers how Cobra drives the A diode.
 **UV** (365/395 nm) is < 0.5 lm/W photopic
 ([Waveform Lighting](https://www.waveformlighting.com/tech/top-4-things-to-consider-before-buying-uv-blacklights))
 — treat as zero photometric contribution.

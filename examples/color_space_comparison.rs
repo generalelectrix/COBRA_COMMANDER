@@ -1,21 +1,22 @@
 //! Throwaway PNG generator that compares how HSV, HSI, and HSLuv each render
-//! into RGB and RGBW emitter spaces.
+//! into RGB, RGBW and RGBWA emitter spaces.
 //!
 //! Output layout (rows × cols):
-//!     HSV   RGB | HSV   RGBW
-//!     HSI   RGB | HSI   RGBW
-//!     HSLuv RGB | HSLuv RGBW
+//!     HSV   RGB | HSV   RGBW | HSV   RGBWA
+//!     HSI   RGB | HSI   RGBW | HSI   RGBWA
+//!     HSLuv RGB | HSLuv RGBW | HSLuv RGBWA
 //!
 //! Each panel is a hue × saturation grid. Each cell is a perceived-color
-//! swatch on top with grayscale per-diode strips beneath, so the W diode's
-//! contribution is visible even on an sRGB monitor.
+//! swatch on top with grayscale per-diode strips beneath, so the W and A
+//! diodes' contributions are visible even on an sRGB monitor.
 
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
 use cobra_commander::color::{
-    HSLUV_LIGHTNESS_OFFSET, Hsi, Hsluv, Hsv, RenderColor, W_DIODE_BRIGHTNESS,
+    AMBER_DIODE, ColorRgbwa, HSLUV_LIGHTNESS_OFFSET, Hsi, Hsluv, Hsv, RenderColor,
+    W_DIODE_BRIGHTNESS,
 };
 use image::{ImageBuffer, Rgb};
 use number::{Phase, UnipolarFloat};
@@ -54,13 +55,22 @@ struct Args {
     #[clap(long, default_value_t = 24)]
     swatch_h: u32,
 
-    /// Per-diode strip height in pixels (3 strips for RGB, 4 for RGBW).
+    /// Per-diode strip height in pixels (3 strips for RGB, 4 for RGBW, 5 for RGBWA).
     #[clap(long, default_value_t = 6)]
     strip_h: u32,
 
     /// Gutter in pixels between panels.
     #[clap(long, default_value_t = 16)]
     gutter: u32,
+}
+
+impl Args {
+    /// Height of one cell. Cells differ in strip count between gamuts; every
+    /// cell takes the largest so panel rows align even though their content
+    /// differs.
+    fn cell_h(&self) -> u32 {
+        self.swatch_h + Gamut::MAX_DIODES * self.strip_h
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -85,20 +95,25 @@ impl Space {
 enum Gamut {
     Rgb,
     Rgbw,
+    Rgbwa,
 }
 
 impl Gamut {
-    const ALL: [Gamut; 2] = [Gamut::Rgb, Gamut::Rgbw];
-    fn n_diodes(self) -> u32 {
+    const ALL: [Gamut; 3] = [Gamut::Rgb, Gamut::Rgbw, Gamut::Rgbwa];
+    /// The most diodes any gamut has.
+    const MAX_DIODES: u32 = Gamut::Rgbwa.n_diodes();
+    const fn n_diodes(self) -> u32 {
         match self {
             Gamut::Rgb => 3,
             Gamut::Rgbw => 4,
+            Gamut::Rgbwa => 5,
         }
     }
     fn label(self) -> &'static str {
         match self {
             Gamut::Rgb => "RGB",
             Gamut::Rgbw => "RGBW",
+            Gamut::Rgbwa => "RGBWA",
         }
     }
 }
@@ -116,11 +131,8 @@ fn main() -> Result<()> {
         simulated_kw,
     };
 
-    // Cells differ in height between RGB (3 strips) and RGBW (4 strips); pick
-    // the larger so panel rows align even though the row content differs.
-    let cell_h_max = args.swatch_h + 4 * args.strip_h;
     let panel_w = args.cell_w * args.hue_steps;
-    let panel_h = cell_h_max * args.sat_steps;
+    let panel_h = args.cell_h() * args.sat_steps;
 
     let n_cols = Gamut::ALL.len() as u32;
     let n_rows = Space::ALL.len() as u32;
@@ -169,7 +181,7 @@ fn main() -> Result<()> {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    println!("  per cell: swatch on top, then per-diode grayscale strips (R, G, B[, W])");
+    println!("  per cell: swatch on top, then per-diode grayscale strips (R, G, B[, W[, A]])");
     println!("  hsluv lightness: {:.4}", lightness.val());
     println!("  simulated kw:    {:.4}", simulated_kw);
     Ok(())
@@ -192,7 +204,7 @@ fn render_panel(
     appearance: Appearance,
 ) {
     let n_strips = gamut.n_diodes();
-    let cell_h = args.swatch_h + 4 * args.strip_h; // align row heights across gamuts
+    let cell_h = args.cell_h();
 
     for sy in 0..args.sat_steps {
         let sat = sat_for_row(sy, args.sat_steps);
@@ -224,7 +236,7 @@ fn sat_for_row(sy: u32, sat_steps: u32) -> UnipolarFloat {
 
 struct Cell {
     swatch: [u8; 3],
-    diodes: [u8; 4], // index 3 is W; ignored for RGB gamut
+    diodes: ColorRgbwa, // index 3 is W, index 4 is A; zero for smaller gamuts
 }
 
 fn build_cell(
@@ -238,75 +250,50 @@ fn build_cell(
         lightness,
         simulated_kw,
     } = appearance;
-    match (space, gamut) {
-        (Space::Hsv, Gamut::Rgb) => {
-            let c = Hsv {
-                hue,
-                sat,
-                val: UnipolarFloat::ONE,
-            };
-            cell_from_rgb(c.rgb())
+    let color: Box<dyn RenderColor> = match space {
+        Space::Hsv => Box::new(Hsv {
+            hue,
+            sat,
+            val: UnipolarFloat::ONE,
+        }),
+        Space::Hsi => Box::new(Hsi {
+            hue,
+            sat,
+            intensity: UnipolarFloat::ONE,
+        }),
+        Space::Hsluv => Box::new(Hsluv {
+            hue,
+            sat,
+            lightness,
+        }),
+    };
+    let drive = match gamut {
+        Gamut::Rgb => {
+            let [r, g, b] = color.rgb();
+            [r, g, b, 0, 0]
         }
-        (Space::Hsv, Gamut::Rgbw) => {
-            let c = Hsv {
-                hue,
-                sat,
-                val: UnipolarFloat::ONE,
-            };
-            cell_from_rgbw(c.rgbw(), simulated_kw)
+        Gamut::Rgbw => {
+            let [r, g, b, w] = color.rgbw();
+            [r, g, b, w, 0]
         }
-        (Space::Hsi, Gamut::Rgb) => {
-            let c = Hsi {
-                hue,
-                sat,
-                intensity: UnipolarFloat::ONE,
-            };
-            cell_from_rgb(c.rgb())
-        }
-        (Space::Hsi, Gamut::Rgbw) => {
-            let c = Hsi {
-                hue,
-                sat,
-                intensity: UnipolarFloat::ONE,
-            };
-            cell_from_rgbw(c.rgbw(), simulated_kw)
-        }
-        (Space::Hsluv, Gamut::Rgb) => {
-            let c = Hsluv {
-                hue,
-                sat,
-                lightness,
-            };
-            cell_from_rgb(c.rgb())
-        }
-        (Space::Hsluv, Gamut::Rgbw) => {
-            let c = Hsluv {
-                hue,
-                sat,
-                lightness,
-            };
-            cell_from_rgbw(c.rgbw(), simulated_kw)
-        }
-    }
+        Gamut::Rgbwa => color.rgbwa(),
+    };
+    cell_from_rgbwa(drive, simulated_kw)
 }
 
-fn cell_from_rgb(rgb: [u8; 3]) -> Cell {
-    Cell {
-        swatch: rgb,
-        diodes: [rgb[0], rgb[1], rgb[2], 0],
-    }
-}
-
-fn cell_from_rgbw(rgbw: [u8; 4], kw: f64) -> Cell {
-    let r = rgbw[0] as f64 / 255.0;
-    let g = rgbw[1] as f64 / 255.0;
-    let b = rgbw[2] as f64 / 255.0;
-    let w = rgbw[3] as f64 / 255.0;
-    let contrib = w * kw / 3.0;
+/// A cell showing the light of an RGBWA drive, with W emitting `kw`
+/// chromatic-channel-units and A emitting its red/green drive equivalent.
+fn cell_from_rgbwa(rgbwa: ColorRgbwa, kw: f64) -> Cell {
+    let [r, g, b, w, a] = rgbwa.map(|v| v as f64 / 255.0);
+    let white = w * kw / 3.0;
     let to_u8 = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     Cell {
-        swatch: [to_u8(r + contrib), to_u8(g + contrib), to_u8(b + contrib)],
-        diodes: rgbw,
+        swatch: [
+            to_u8(r + white + a * AMBER_DIODE.red),
+            to_u8(g + white + a * AMBER_DIODE.green),
+            to_u8(b + white),
+        ],
+        diodes: rgbwa,
     }
 }
 
