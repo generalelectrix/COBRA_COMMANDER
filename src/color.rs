@@ -3,9 +3,9 @@
 use std::f64::consts::PI;
 
 use fixture_macros::AsPatchOption;
-use hsluv::hsluv_to_rgb;
 use log::debug;
 use number::{Phase, UnipolarFloat};
+use palette::{Srgb, convert::FromColorUnclamped, white_point::D65};
 use serde::Deserialize;
 use strum_macros::{Display, EnumIter};
 
@@ -173,9 +173,9 @@ impl Hsluv {
     fn linear_rgb(&self) -> (f64, f64, f64) {
         // The exact `f` above asks "what HSLuv hue produces the same
         // chromaticity as HSV at this input?" Calling its closed form
-        // requires two hsluv-crate round-trips per render; the spline
-        // below approximates `f` directly so the runtime cost is one
-        // hsluv_to_rgb call plus a handful of multiplies.
+        // requires two HSLuv round-trips per render; the spline below
+        // approximates `f` directly so the runtime cost is one HSLuv
+        // conversion plus a handful of multiplies.
         //
         // `f` has surprising shape: it's nearly flat at the three RGB
         // primaries (tangent ≈ 2°/unit-t) because pure-primary HSV stays
@@ -188,7 +188,7 @@ impl Hsluv {
         //
         // Values are unwrapped (monotonically increasing past 360°) so
         // the segment math doesn't need to handle the green↔red wrap.
-        // hsluv_to_rgb accepts angles > 360° and wraps internally.
+        // The HSLuv conversion is periodic in hue, so angles > 360° are fine.
         const N_SEG: usize = 24;
         const ANCHOR_DEG: [f64; N_SEG] = [
             127.7150, 129.6099, 136.6877, 155.0453, 192.1771, 233.5490, 255.5095, 263.7201,
@@ -220,12 +220,17 @@ impl Hsluv {
             + (t3 - 2.0 * t2 + t) * m0
             + (-2.0 * t3 + 3.0 * t2) * p1
             + (t3 - t2) * m1;
-        let (r, g, b) = hsluv_to_rgb(
+        let hsluv = palette::Hsluv::<D65, f64>::new(
             hue_degrees,
             self.sat.val() * 100.,
             self.lightness.val() * 100.,
         );
-        (r.clamp(0., 1.), g.clamp(0., 1.), b.clamp(0., 1.))
+        let rgb = Srgb::from_color_unclamped(hsluv);
+        (
+            rgb.red.clamp(0., 1.),
+            rgb.green.clamp(0., 1.),
+            rgb.blue.clamp(0., 1.),
+        )
     }
 }
 
@@ -388,24 +393,10 @@ pub fn hsv_to_rgb(hue: Phase, sat: UnipolarFloat, val: UnipolarFloat) -> ColorRg
 
 fn hsv_to_linear_rgb(hue: Phase, sat: UnipolarFloat, val: UnipolarFloat) -> (f64, f64, f64) {
     let hue = hue + 1. / 3.;
-    if sat == 0.0 {
-        return (val.val(), val.val(), val.val());
-    }
-    let var_h = if hue == 1.0 { 0.0 } else { hue.val() * 6.0 };
-
-    let var_i = var_h.floor();
-    let var_1 = val.val() * (1.0 - sat.val());
-    let var_2 = val.val() * (1.0 - sat.val() * (var_h - var_i));
-    let var_3 = val.val() * (1.0 - sat.val() * (1.0 - (var_h - var_i)));
-
-    match var_i as i64 {
-        0 => (val.val(), var_3, var_1),
-        1 => (var_2, val.val(), var_1),
-        2 => (var_1, val.val(), var_3),
-        3 => (var_1, var_2, val.val()),
-        4 => (var_3, var_1, val.val()),
-        _ => (val.val(), var_1, var_2),
-    }
+    let hsv =
+        palette::Hsv::<palette::encoding::Srgb, f64>::new(hue.val() * 360., sat.val(), val.val());
+    let rgb = Srgb::from_color_unclamped(hsv);
+    (rgb.red, rgb.green, rgb.blue)
 }
 
 /// Convert unit-scaled HSI into a 24-bit RGB color.
@@ -525,6 +516,52 @@ fn linear_rgb_to_rgbw((r, g, b): (f64, f64, f64)) -> ColorRgbw {
 
 fn unit_to_u8(v: f64) -> u8 {
     (255. * v).round() as u8
+}
+
+#[cfg(test)]
+mod named_hue_tests {
+    use number::{Phase, UnipolarFloat};
+
+    use super::*;
+
+    #[test]
+    fn named_hues_render_as_pure_rgb_hues() {
+        // Hue (green at 0) and the RGB pattern it names.
+        let named = [
+            ("green", 0. / 6., [0., 1., 0.]),
+            ("cyan", 1. / 6., [0., 1., 1.]),
+            ("blue", 2. / 6., [0., 0., 1.]),
+            ("magenta", 3. / 6., [1., 0., 1.]),
+            ("red", 4. / 6., [1., 0., 0.]),
+            ("yellow", 5. / 6., [1., 1., 0.]),
+        ];
+        for (name, hue, pattern) in named {
+            let hue = Phase::new(hue);
+            let sat = UnipolarFloat::ONE;
+            let hsv = Hsv {
+                hue,
+                sat,
+                val: UnipolarFloat::ONE,
+            }
+            .linear_rgb();
+            let hsluv = Hsluv {
+                hue,
+                sat,
+                lightness: HSLUV_LIGHTNESS_OFFSET,
+            }
+            .linear_rgb();
+            for (space, (r, g, b)) in [("HSV", hsv), ("HSLuv", hsluv)] {
+                let peak = r.max(g).max(b);
+                assert!(peak > 0.1, "{space} {name} is dark: ({r}, {g}, {b})");
+                for (channel, want) in [r, g, b].into_iter().zip(pattern) {
+                    assert!(
+                        (channel / peak - want).abs() < 0.01,
+                        "{space} {name} is not pure {name}: ({r:.4}, {g:.4}, {b:.4})"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
