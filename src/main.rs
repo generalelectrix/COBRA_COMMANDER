@@ -56,6 +56,7 @@ mod config_gui;
 mod control;
 mod dmx;
 mod fixture;
+mod fuzzy;
 mod gui_state;
 mod local_ip_watch;
 mod master;
