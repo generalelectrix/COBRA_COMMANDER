@@ -12,7 +12,7 @@ use crate::control::MetaCommand;
 use crate::dmx::DmxAddr;
 use crate::fixture::patch::{PatchOption, Patcher};
 use crate::gui_state::PatchSnapshot;
-use crate::ui_util::{GuiContext, char_width_for, row_height_for};
+use crate::ui_util::{GuiContext, char_width_for, row_height_for, search_combo};
 use gui_common::{
     STATUS_COLORS, cancel_button, confirm_button, confirm_button_enabled, dnd_reorder,
 };
@@ -872,22 +872,15 @@ impl PatchPanel<'_> {
             return;
         };
 
-        let prev_idx = form.fixture_type_idx;
-        let selected_name = self
-            .patchers
-            .get(form.fixture_type_idx)
-            .map(|p| p.name.0)
-            .unwrap_or("(none)");
-
-        egui::ComboBox::from_id_salt("fixture_type")
-            .selected_text(selected_name)
-            .show_ui(ui, |ui| {
-                for (i, p) in self.patchers.iter().enumerate() {
-                    ui.selectable_value(&mut form.fixture_type_idx, i, p.name.0);
-                }
-            });
-
-        if form.fixture_type_idx != prev_idx {
+        let fixture_types: Vec<&str> = self.patchers.iter().map(|p| p.name.0).collect();
+        if search_combo(
+            ui,
+            "fixture_type",
+            &fixture_types,
+            &mut form.fixture_type_idx,
+        )
+        .changed()
+        {
             form.sync_options(self.patchers);
         }
 
