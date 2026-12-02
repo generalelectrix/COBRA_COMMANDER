@@ -32,6 +32,7 @@ pub enum ColorSpace {
 pub trait RenderColor {
     fn rgb(&self) -> ColorRgb;
     fn rgbw(&self) -> ColorRgbw;
+    fn rgbwa(&self) -> ColorRgbwa;
     fn hsv(&self) -> ColorHsv;
     /// The (gamma-encoded) sRGB value, i.e. [`rgb`](Self::rgb) before 8-bit
     /// quantization — for consumers that need the full precision.
@@ -54,6 +55,9 @@ impl RenderColor for Hsv {
     }
     fn rgbw(&self) -> ColorRgbw {
         linear_rgb_to_rgbw(self.linear_rgb())
+    }
+    fn rgbwa(&self) -> ColorRgbwa {
+        linear_rgb_to_rgbwa(self.linear_rgb())
     }
     fn hsv(&self) -> ColorHsv {
         // This controller defines green as hue = 0.
@@ -109,6 +113,11 @@ impl RenderColor for Hsi {
     fn rgbw(&self) -> ColorRgbw {
         hsi_to_rgbw(self.hue, self.sat, self.intensity)
     }
+    fn rgbwa(&self) -> ColorRgbwa {
+        // The HSI sectors are built from R, G, B and W alone; amber stays dark.
+        let [r, g, b, w] = self.rgbw();
+        [r, g, b, w, 0]
+    }
     fn hsv(&self) -> ColorHsv {
         unimplemented!("conversion from HSI to HSV is not implemented");
     }
@@ -142,6 +151,10 @@ impl RenderColor for Hsluv {
 
     fn rgbw(&self) -> ColorRgbw {
         linear_rgb_to_rgbw(self.linear_rgb())
+    }
+
+    fn rgbwa(&self) -> ColorRgbwa {
+        linear_rgb_to_rgbwa(self.linear_rgb())
     }
 
     fn hsv(&self) -> ColorHsv {
@@ -364,6 +377,55 @@ pub mod cmy {
 /// SK6812-class pixel strings and warm-white phosphor parts.
 pub const W_DIODE_BRIGHTNESS: f64 = 2.0;
 
+/// The light of one die at full drive, expressed as the R, G and B drive
+/// that emits the same light.
+#[derive(Debug, Clone, Copy)]
+pub struct DieLight {
+    pub red: f64,
+    pub green: f64,
+    pub blue: f64,
+}
+
+impl DieLight {
+    /// Move as much of `rgb` onto this die as it can carry, and return the
+    /// die's drive: the largest value in `[0, 1]` at which its light fits
+    /// within `rgb`. `rgb` keeps the drive that is left.
+    fn take(&self, rgb: &mut (f64, f64, f64)) -> f64 {
+        let (r, g, b) = *rgb;
+        let drive = [(r, self.red), (g, self.green), (b, self.blue)]
+            .into_iter()
+            .filter(|&(_, die)| die > 0.)
+            .map(|(have, die)| have / die)
+            .fold(1., f64::min)
+            .max(0.);
+        *rgb = (
+            r - drive * self.red,
+            g - drive * self.green,
+            b - drive * self.blue,
+        );
+        drive
+    }
+}
+
+/// The W diode at full drive: [`W_DIODE_BRIGHTNESS`] chromatic-channel-units,
+/// spread evenly over R, G and B.
+const WHITE_DIODE: DieLight = DieLight {
+    red: W_DIODE_BRIGHTNESS / 3.,
+    green: W_DIODE_BRIGHTNESS / 3.,
+    blue: W_DIODE_BRIGHTNESS / 3.,
+};
+
+/// The A diode at full drive.
+///
+/// Hex pars with direct (AlInGaP) amber near 595 nm measure about
+/// 0.51 red + 0.17 green, so amber stands in for roughly 0.7
+/// chromatic-channel-units of drive. `AMBER_DIODE.md` gives the derivation.
+pub const AMBER_DIODE: DieLight = DieLight {
+    red: 0.51,
+    green: 0.17,
+    blue: 0.,
+};
+
 /// An HSV color in an output 24-bit space.
 /// This is an uncommon output model, but a few models of DMX fixture do use it.
 pub type ColorHsv = [u8; 3];
@@ -375,6 +437,9 @@ pub type ColorRgb = [u8; 3];
 /// 32-bit RGBW color.
 /// Used by LED fixtures with a white diode in addition to RGB.
 pub type ColorRgbw = [u8; 4];
+
+/// 40-bit RGBWA color: RGB plus white and amber diodes.
+pub type ColorRgbwa = [u8; 5];
 
 /// Convert unit-scaled HSV into a 24-bit RGB color.
 ///
@@ -511,20 +576,88 @@ pub fn hsi_to_rgbw(hue: Phase, sat: UnipolarFloat, intensity: UnipolarFloat) -> 
 /// Exactly one of R/G/B is zero except on near-white inputs where W
 /// saturates at unit drive, in which case the chromatic channels carry
 /// the residual achromatic load.
-fn linear_rgb_to_rgbw((r, g, b): (f64, f64, f64)) -> ColorRgbw {
-    let m = r.min(g).min(b);
-    let w = (3. * m / W_DIODE_BRIGHTNESS).min(1.);
-    let c = w * W_DIODE_BRIGHTNESS / 3.;
+fn linear_rgb_to_rgbw(mut rgb: (f64, f64, f64)) -> ColorRgbw {
+    let white = WHITE_DIODE.take(&mut rgb);
+    let (r, g, b) = rgb;
     [
-        unit_to_u8(r - c),
-        unit_to_u8(g - c),
-        unit_to_u8(b - c),
-        unit_to_u8(w),
+        unit_to_u8(r),
+        unit_to_u8(g),
+        unit_to_u8(b),
+        unit_to_u8(white),
+    ]
+}
+
+/// Convert linear RGB in `[0, 1]` to an RGBWA drive vector: brightness-aware
+/// white subtraction, then the same subtraction for [`AMBER_DIODE`] from the
+/// red and green that remain.
+///
+/// W keeps its white-subtraction drive. On a fixture whose W and A emit the
+/// light their constants describe, the output emits the same light as the
+/// input would on the chromatic diodes alone.
+///
+/// One of R/G is zero unless A saturates at unit drive, in which case R and G
+/// together carry the remainder.
+fn linear_rgb_to_rgbwa(mut rgb: (f64, f64, f64)) -> ColorRgbwa {
+    let white = WHITE_DIODE.take(&mut rgb);
+    let amber = AMBER_DIODE.take(&mut rgb);
+    let (r, g, b) = rgb;
+    [
+        unit_to_u8(r),
+        unit_to_u8(g),
+        unit_to_u8(b),
+        unit_to_u8(white),
+        unit_to_u8(amber),
     ]
 }
 
 fn unit_to_u8(v: f64) -> u8 {
     (255. * v).round() as u8
+}
+
+#[cfg(test)]
+mod rgbwa_tests {
+    use super::*;
+
+    /// One DMX step, as unit drive.
+    const STEP: f64 = 1. / 255.;
+
+    #[test]
+    fn rgbwa_keeps_rgbw_light_and_white_while_maximizing_amber() {
+        let levels: Vec<f64> = (0..=20).map(|i| i as f64 / 20.).collect();
+        for &r in &levels {
+            for &g in &levels {
+                for &b in &levels {
+                    let rgbw = linear_rgb_to_rgbw((r, g, b));
+                    let rgbwa = linear_rgb_to_rgbwa((r, g, b));
+                    let ctx = format!("input ({r}, {g}, {b}) -> {rgbwa:?}");
+
+                    assert_eq!(rgbwa[3], rgbw[3], "W drive differs from RGBW: {ctx}");
+
+                    // The light of each die, as chromatic drive, sums back to the input.
+                    let [ro, go, bo, wo, ao] = rgbwa.map(|v| v as f64 * STEP);
+                    let white = wo * W_DIODE_BRIGHTNESS / 3.;
+                    let emitted = [
+                        ro + white + ao * AMBER_DIODE.red,
+                        go + white + ao * AMBER_DIODE.green,
+                        bo + white,
+                    ];
+                    for (e, want) in emitted.into_iter().zip([r, g, b]) {
+                        assert!(
+                            (e - want).abs() <= 1.5 * STEP,
+                            "emitted {emitted:?} != input: {ctx}"
+                        );
+                    }
+
+                    // Amber takes all the red/green it can carry: below full
+                    // drive, one of red and green is used up.
+                    assert!(
+                        rgbwa[0] == 0 || rgbwa[1] == 0 || rgbwa[4] == 255,
+                        "red and green both left over below full amber: {ctx}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

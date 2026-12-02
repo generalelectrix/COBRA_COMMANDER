@@ -437,17 +437,16 @@ impl Model {
                 buf[6] = 0;
             }
             Self::Rgbwa => {
-                Self::Rgbw.render(&mut buf[0..4], renderer);
-                buf[4] = 0;
-                // TODO: decide what to do with Amber
-                // Amber probably isn't well standardized, even worse than white.
+                if let Some(rgbwa) = buf.get_mut(0..5) {
+                    rgbwa.copy_from_slice(&renderer.rgbwa());
+                }
             }
             Self::Rgbwau => {
-                Self::Rgbw.render(&mut buf[0..4], renderer);
-                // TODO: decide what to do with Amber
-                // Amber probably isn't well standardized, even worse than white.
-                buf[4] = 0;
-                buf[5] = 0;
+                Self::Rgbwa.render(buf, renderer);
+                // UV takes no part in color mixing.
+                if let Some(uv) = buf.get_mut(5) {
+                    *uv = 0;
+                }
             }
             Self::Hsv => {
                 let [h, s, v] = renderer.hsv();
