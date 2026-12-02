@@ -9,7 +9,6 @@ const CHARS_PER_EDIT: usize = 4;
 /// A name matches when, ignoring case, `query` is at most one edit per
 /// [`CHARS_PER_EDIT`] of its characters away from some run of consecutive
 /// characters in the name. An empty query matches every name.
-#[cfg_attr(not(test), expect(unused))]
 pub fn matches(query: &str, names: &[&str]) -> Vec<usize> {
     let max_edits = query.chars().count() / CHARS_PER_EDIT;
     let mut found: Vec<_> = names
